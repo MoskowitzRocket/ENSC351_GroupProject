@@ -283,10 +283,12 @@ int setup_mode_run(const setup_mode_ctx_t *ctx, app_settings_t *settings)
         snprintf(labels[MAX_PLANTS], sizeof labels[MAX_PLANTS], "Done");
         options[MAX_PLANTS] = labels[MAX_PLANTS];
 
-        sel = ui_choose_option(ctx, "Select plant:", options, MAX_PLANTS + 1, sel);
+        sel = ui_choose_option(ctx, "Plant (or Done)", options, MAX_PLANTS + 1, sel);
         if (sel == MAX_PLANTS)
             break;
+
         edit_plant(ctx, &settings->plant[sel], sel);
+        sel = MAX_PLANTS;   /* after an edit, default to "Done" */
     }
 
     lcd_show(ctx, "Setup done", "Resuming...");
