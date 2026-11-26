@@ -36,7 +36,7 @@ static const char *state_name(const settings_t *settings, const state_t *state)
     return "Idle";
 }
 
-/* Time until next watering, formatted to fit 16 chars. */
+/* "02:03:04" or "1d 02h 03m" -- caller adds the "P2 " prefix */
 static void format_countdown(char *out, size_t size, const settings_t *settings,
                              const state_t *state)
 {
@@ -51,15 +51,13 @@ static void format_countdown(char *out, size_t size, const settings_t *settings,
     uint32_t s = remaining % 60U;
 
     if (d > 0)
-        snprintf(out, size, "Next %ud %02uh %02um", (unsigned)d, (unsigned)h,
-                 (unsigned)m);
+        snprintf(out, size, "%ud %02uh %02um", (unsigned)d, (unsigned)h, (unsigned)m);
     else
-        snprintf(out, size, "Next %02u:%02u:%02u", (unsigned)h, (unsigned)m,
-                 (unsigned)s);
+        snprintf(out, size, "%02u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
 }
 
-void update_display(lcd_hal_t *lcd, const settings_t *settings,
-                    const state_t *state, int moisture)
+void update_display(lcd_hal_t *lcd, const app_settings_t *settings,
+                    const state_t *states, const int *moisture)
 {
     static uint64_t last_refresh = 0;
 
@@ -68,26 +66,48 @@ void update_display(lcd_hal_t *lcd, const settings_t *settings,
         return;
     last_refresh = t;
 
+    int active[MAX_PLANTS], n = 0;
+    for (int i = 0; i < MAX_PLANTS; i++)
+        if (settings->plant[i].enabled)
+            active[n++] = i;
+
     char line1[32];
     char line2[32];
-    bool info_pane = (t / PANE_PERIOD_MS) % 2 == 1;
+    unsigned pane = (unsigned)((t / PANE_PERIOD_MS) % (uint64_t)(n + 1));
 
-    if (!info_pane) {
-        /* Pane 1: current time + mode */
+    if (pane == 0) {
+        /* Clock + one-glance summary: A=auto T=timed W=watering -=off */
         time_t now = time(NULL);
         struct tm tm_now;
         localtime_r(&now, &tm_now);
         strftime(line1, sizeof line1, "%I:%M:%S", &tm_now);
-        snprintf(line2, sizeof line2, "Mode: %s",
-                 settings->mode == MODE_AUTO ? "Auto" : "Timed");
-    } else if (settings->mode == MODE_AUTO) {
-        /* Pane 2 (auto): moisture + state */
-        snprintf(line1, sizeof line1, "Moisture: %d", moisture);
-        snprintf(line2, sizeof line2, "State: %s", state_name(settings, state));
+
+        if (n == 0) {
+            snprintf(line2, sizeof line2, "No plants on");
+        } else {
+            size_t off = 0;
+            line2[0] = '\0';
+            for (int i = 0; i < MAX_PLANTS; i++) {
+                const settings_t *ps = &settings->plant[i];
+                char c = !ps->enabled ? '-'
+                       : states[i].watering ? 'W'
+                       : ps->mode == MODE_AUTO ? 'A' : 'T';
+                off += (size_t)snprintf(line2 + off, sizeof line2 - off,
+                                        "%s%d%c", i ? " " : "", i + 1, c);
+            }
+        }
     } else {
-        /* Pane 2 (timed): countdown + state */
-        format_countdown(line1, sizeof line1, settings, state);
-        snprintf(line2, sizeof line2, "State: %s", state_name(settings, state));
+        int p = active[pane - 1];
+        const settings_t *ps = &settings->plant[p];
+
+        if (ps->mode == MODE_AUTO) {
+            snprintf(line1, sizeof line1, "P%d Moist: %d", p + 1, moisture[p]);
+        } else {
+            char cd[24];
+            format_countdown(cd, sizeof cd, ps, &states[p]);
+            snprintf(line1, sizeof line1, "P%d %.16s", p + 1, cd);
+        }
+        snprintf(line2, sizeof line2, "State: %s", state_name(ps, &states[p]));
     }
 
     show(lcd, line1, line2);

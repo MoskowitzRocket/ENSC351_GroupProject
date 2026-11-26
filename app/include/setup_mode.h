@@ -14,7 +14,7 @@ typedef struct {
     joystick_hal_t *joystick;
     lcd_hal_t *lcd;
     relay_hal_t *relay;
-    unsigned int pump_channel;
+    // unsigned int pump_channel;
 } setup_mode_ctx_t;
 
 // True if the button is pressed or the joystick is deflected.
@@ -24,6 +24,6 @@ bool setup_mode_input_active(joystick_hal_t *joystick, joystick_pos_t *pos);
 // Runs the interactive setup (pump off, choose Auto/Timed, etc.),
 // updating `settings`. Blocks until the user finishes.
 // Returns 0 on success, -1 if the pump could not be turned off.
-int setup_mode_run(const setup_mode_ctx_t *ctx, settings_t *settings);
+int setup_mode_run(const setup_mode_ctx_t *ctx, app_settings_t* settings);
 
 #endif /* SETUP_MODE_H */

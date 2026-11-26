@@ -2,6 +2,7 @@
 // Has main(); does initialization and cleanup and perhaps some basic logic.
 
 #include <stdio.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -115,52 +116,35 @@ static int init_hal(app_hal_t *hal)
     return 0;
 }
 
-// static int update_timed_watering(app_hal_t *hal, const settings_t *settings,
-//                                  state_t *state)
-// {
-//     const uint32_t now = (uint32_t)time(NULL);
+static bool any_watering(const state_t *states)
+{
+    for (int i = 0; i < MAX_PLANTS; i++)
+        if (states[i].watering)
+            return true;
+    return false;
+}
 
-//     if (settings->mode != MODE_TIMED)
-//         return 0;
+static void reset_state(state_t *st)
+{
+    memset(st, 0, sizeof *st);
+    st->lastWaterTime = (uint32_t)time(NULL);
+}
 
-//     if (!state->watering) {
-//         const uint32_t interval_s = settings_interval_ms(settings) / 1000U;
-//         if (now - state->lastWaterTime < interval_s)
-//             return 0;
-
-//         relay_status_t status =
-//             relay_hal_set(hal->relay, PUMP_RELAY_CHANNEL, true);
-//         if (status != RELAY_OK) {
-//             fprintf(stderr, "Pump start failed: %s\n",
-//                     relay_hal_strerror(status));
-//             return -1;
-//         }
-
-//         state->watering = true;
-//         state->waterStartTime = now;
-//         printf("[timed] watering started\n");
-//         return 0;
-//     }
-
-//     if (now - state->waterStartTime < settings->durationSec)
-//         return 0;
-
-//     relay_status_t status =
-//         relay_hal_set(hal->relay, PUMP_RELAY_CHANNEL, false);
-//     if (status != RELAY_OK) {
-//         fprintf(stderr, "Pump shutdown failed: %s\n",
-//                 relay_hal_strerror(status));
-//         return -1;
-//     }
-
-//     state->watering = false;
-//     state->lastWaterTime = now;
-//     state->waterStartTime = 0;
-//     state->totalThisCycle = 0;
-//     printf("[timed] watering complete; timer reset\n");
-//     return 0;
-// }
-
+/* Returns non-zero on a fatal error (pump won't switch, or SPI is dead). */
+static int update_plant(app_hal_t *hal, const settings_t *ps, state_t *st,
+                        int *moisture, unsigned int plant)
+{
+    if (ps->mode == MODE_AUTO) {
+        int m = cap_moisture_hal_read_channel(&hal->moisture, plant);
+        if (m < 0) {
+            debug_log(stderr, "Plant %u: moisture read failed\n", plant + 1);
+            return -1;
+        }
+        *moisture = m;
+        return automatic_update(ps, st, &hal->moisture, hal->relay, plant, moisture);
+    }
+    return timed_update(ps, st, hal->relay, plant);
+}
 
 int main(void)
 {
@@ -169,36 +153,33 @@ int main(void)
     tzset();
 
     app_hal_t hal = {0};
-    settings_t settings;
-    state_t state = {
-        .watering = false,
-        .lastWaterTime = (uint32_t)time(NULL),
-        .waterStartTime = 0,
-        .totalThisCycle = 0,
-    };
+    app_settings_t settings;
+    state_t state[MAX_PLANTS];
+    int moisture[MAX_PLANTS];
     joystick_pos_t position = {0};
     bool input_was_pressed = false;
+
+    for (int i = 0; i < MAX_PLANTS; i++) {
+        reset_state(&state[i]);
+        moisture[i] = -1;
+    }
 
     if (init_hal(&hal) != 0)
         return 1;
 
-    settings_set_defaults(&settings);
+    app_settings_set_defaults(&settings);
 
     const setup_mode_ctx_t setup_ctx = {
         .joystick = &hal.joystick,
-        .lcd = &hal.lcd,
-        .relay = hal.relay,
-        .pump_channel = PUMP_RELAY_CHANNEL,
+        .lcd      = &hal.lcd,
+        .relay    = hal.relay,
     };
 
     debug_log(stdout, "Plant Waterer Software Starting!!\n");
 
     while (true) {
-        /*
-         * Do not sample setup controls while the pump is running. Relay
-         * switching can produce a transient joystick/button reading.
-         */
-        bool input_now = !state.watering &&
+        /* Don't sample setup controls while ANY pump is running (relay noise). */
+        bool input_now = !any_watering(state) &&
                          setup_mode_input_active(&hal.joystick, &position);
 
         if (input_now && !input_was_pressed) {
@@ -207,38 +188,36 @@ int main(void)
                 break;   /* pump failed to shut off */
 
             /* EEPROM save goes here once you add it */
-            state.lastWaterTime  = (uint32_t)time(NULL);
-            state.totalThisCycle = 0;
-            state.watering       = false;
-            state.waterStartTime = 0;
-
+            for (int i = 0; i < MAX_PLANTS; i++) {
+                reset_state(&state[i]);
+                moisture[i] = -1;
+            }
             input_now = true;   /* don't treat the final SELECT as a new event */
         }
         input_was_pressed = input_now;
 
-        int moisture = cap_moisture_hal_read(&hal.moisture);
-        if (moisture < 0) {
-            debug_log(stderr, "Moisture sensor read failed\n");
+        bool failed = false;
+        for (int i = 0; i < MAX_PLANTS; i++) {
+            if (!settings.plant[i].enabled)
+                continue;
+
+            /* One pump at a time: an idle plant waits while another is running. */
+            if (!state[i].watering && any_watering(state))
+                continue;
+
+            if (update_plant(&hal, &settings.plant[i], &state[i],
+                             &moisture[i], (unsigned int)i) != 0) {
+                failed = true;
+                break;
+            }
+        }
+        if (failed)
             break;
-        }
 
-        if (settings.mode == MODE_AUTO) {
-            if (automatic_update(&settings, &state, &hal.moisture, hal.relay,
-                                 PUMP_RELAY_CHANNEL, &moisture) != 0)
-                break;
-        } else if (settings.mode == MODE_TIMED) {
-            if (timed_update(&settings, &state, hal.relay,
-                             PUMP_RELAY_CHANNEL) != 0)
-                break;
-        }
-
-        update_display(&hal.lcd, &settings, &state, moisture);
-        // printf("Moisture value: %d\n", cap_moisture_hal_read(&hal.moisture));
-
-
+        update_display(&hal.lcd, &settings, state, moisture);
         usleep(50 * 1000);
     }
 
-    cleanup_hal(&hal);
+    cleanup_hal(&hal);   /* relay_hal_deinit -> all_off */
     return 0;
 }

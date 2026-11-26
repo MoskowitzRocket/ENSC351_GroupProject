@@ -199,62 +199,96 @@ static uint16_t ui_choose_value(const setup_mode_ctx_t *ctx, const char *title,
 
 /* ---------- public entry point ---------- */
 
-int setup_mode_run(const setup_mode_ctx_t *ctx, settings_t *settings)
+static void plant_title(char *out, size_t size, int plant, const char *text)
 {
-    static const char *const mode_names[] = { "Auto", "Timed" };
-    static const char *const unit_names[] = { "Min", "Hour", "Day" };
-    /* Indexed by enum Unit. Keeps interval_ms inside uint32_t. */
-    static const uint16_t unit_max[] = { 59, 23, 30 };
+    snprintf(out, size, "P%d %s", plant + 1, text);   /* keep text <= 12 chars */
+}
 
+static const char *plant_summary(const settings_t *s)
+{
+    if (!s->enabled) return "Off";
+    return s->mode == MODE_AUTO ? "Auto" : "Timed";
+}
+
+static void edit_plant(const setup_mode_ctx_t *ctx, settings_t *s, int plant)
+{
+    static const char *const onoff_names[] = { "Off", "On" };
+    static const char *const mode_names[]  = { "Auto", "Timed" };
+    static const char *const unit_names[]  = { "Min", "Hour", "Day" };
+    static const uint16_t unit_max[]       = { 59, 23, 30 };
+    char title[24];
+    char line[24];
+
+    debug_log(stdout, "[setup] editing plant %d\n", plant + 1);
+
+    plant_title(title, sizeof title, plant, "Enabled:");
+    s->enabled = ui_choose_option(ctx, title, onoff_names, 2,
+                                  s->enabled ? 1 : 0) == 1;
+    if (!s->enabled) {
+        debug_print_settings("plant disabled", s);
+        return;
+    }
+
+    plant_title(title, sizeof title, plant, "Mode:");
+    s->mode = (enum Mode)ui_choose_option(ctx, title, mode_names, 2, (int)s->mode);
+
+    if (s->mode == MODE_AUTO) {
+        plant_title(title, sizeof title, plant, "Moist thresh");
+        s->moistureThreshold = ui_choose_value(ctx, title, 0, 4095,
+                                               s->moistureThreshold, 1, 25, "");
+    } else {
+        plant_title(title, sizeof title, plant, "Every:");
+        s->freqUnit = (enum Unit)ui_choose_option(ctx, title, unit_names, 3,
+                                                  (int)s->freqUnit);
+
+        plant_title(title, sizeof title, plant, "Frequency");
+        s->freqValue = ui_choose_value(ctx, title, 1, unit_max[s->freqUnit],
+                                       s->freqValue, 1, 5, unit_names[s->freqUnit]);
+
+        plant_title(title, sizeof title, plant, "Water length");
+        s->durationSec = ui_choose_value(ctx, title, 1, 600,
+                                         s->durationSec, 1, 10, "sec");
+
+        snprintf(line, sizeof line, "%lu ms", (unsigned long)settings_interval_ms(s));
+        plant_title(title, sizeof title, plant, "Interval set");
+        lcd_show(ctx, title, line);
+        usleep(1500 * 1000);
+    }
+    debug_print_settings("final settings", s);
+}
+
+int setup_mode_run(const setup_mode_ctx_t *ctx, app_settings_t *settings)
+{
     debug_log(stdout, "[setup] entering setup mode\n");
-    debug_print_settings("initial settings", settings);
 
-    /* Pump OFF */
-    relay_status_t rs = relay_hal_set(ctx->relay, ctx->pump_channel, false);
+    /* All pumps OFF */
+    relay_status_t rs = relay_hal_all_off(ctx->relay);
     if (rs != RELAY_OK) {
         debug_log(stderr, "Pump shutdown failed: %s\n", relay_hal_strerror(rs));
-        debug_log(stderr, "[setup] failed to enter setup mode\n");
         return -1;
     }
-    debug_log(stdout, "[setup] pump off\n");
-
-    lcd_show(ctx, "Setup Mode", "Pump OFF");
+    lcd_show(ctx, "Setup Mode", "Pumps OFF");
     usleep(1000 * 1000);
 
-    settings->mode = (enum Mode)ui_choose_option(ctx, "Mode:", mode_names, 2,
-                                                 (int)settings->mode);
+    char labels[MAX_PLANTS + 1][16];
+    const char *options[MAX_PLANTS + 1];
+    int sel = 0;
 
-    if (settings->mode == MODE_AUTO) {
-        /* 0..1023 assumes a 10-bit ADC; adjust to your sensor's range. */
-        settings->moistureThreshold = ui_choose_value(
-            ctx, "Moisture thresh",
-                0,
-                4095,
-                settings->moistureThreshold,
-                1,
-                25,
-                "");
-        debug_log(stdout, "[setup] auto settings selected\n");
-    } else {
-        settings->freqUnit = (enum Unit)ui_choose_option(
-            ctx, "Every:", unit_names, 3, (int)settings->freqUnit);
+    for (;;) {
+        for (int i = 0; i < MAX_PLANTS; i++) {
+            snprintf(labels[i], sizeof labels[i], "P%d: %s", i + 1,
+                     plant_summary(&settings->plant[i]));
+            options[i] = labels[i];
+        }
+        snprintf(labels[MAX_PLANTS], sizeof labels[MAX_PLANTS], "Done");
+        options[MAX_PLANTS] = labels[MAX_PLANTS];
 
-        settings->freqValue = ui_choose_value(
-            ctx, "Frequency", 1, unit_max[settings->freqUnit],
-            settings->freqValue, 1, 5, unit_names[settings->freqUnit]);
-
-        settings->durationSec = ui_choose_value(
-            ctx, "Water length", 1, 600, settings->durationSec, 1, 10, "sec");
-
-        char line[24];
-        snprintf(line, sizeof line, "%lu ms",
-                 (unsigned long)settings_interval_ms(settings));
-        lcd_show(ctx, "Interval set", line);
-        usleep(1500 * 1000);
-        debug_log(stdout, "[setup] timed interval: %s\n", line);
+        sel = ui_choose_option(ctx, "Select plant:", options, MAX_PLANTS + 1, sel);
+        if (sel == MAX_PLANTS)
+            break;
+        edit_plant(ctx, &settings->plant[sel], sel);
     }
 
-    debug_print_settings("final settings", settings);
     lcd_show(ctx, "Setup done", "Resuming...");
     usleep(1000 * 1000);
     return 0;

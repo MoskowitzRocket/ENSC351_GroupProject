@@ -10,8 +10,8 @@
 //   Pane 2: Auto  -> moisture reading + state (Idle | Watering | Soaking)
 //           Timed -> time until next watering + state (Idle | Watering)
 // Cheap to call every loop iteration; it rate-limits its own LCD writes.
-void update_display(lcd_hal_t *lcd, const settings_t *settings,
-                    const state_t *state, int moisture);
+void update_display(lcd_hal_t *lcd, const app_settings_t *settings,
+                    const state_t *states, const int *moisture);
 
                     
 #endif

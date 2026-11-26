@@ -16,12 +16,12 @@
 
 
 // Average Reading 10 Captures
-static int read_moisture(cap_moisture_hal_t *sensor)
+static int read_moisture(cap_moisture_hal_t *sensor, unsigned int plant)
 {
     int total = 0;
 
     for (int i = 0; i < 10; i++) {
-        int value = cap_moisture_hal_read(sensor);
+        int value = cap_moisture_hal_read_channel(sensor, plant);
 
         if (value < 0)
             return -1;
@@ -180,7 +180,7 @@ int automatic_update(const settings_t *s, state_t *st, cap_moisture_hal_t *senso
             return 0;
 
         // Read Mositure Level
-        m = read_moisture(sensor);
+        m = read_moisture(sensor, pump_channel);
 
         // *moisture Is Pointer
         // if (moisture) Checks If Pointer Is Not NULL
@@ -221,7 +221,7 @@ int automatic_update(const settings_t *s, state_t *st, cap_moisture_hal_t *senso
         return 0;
 
     // Read Moisture
-    m = read_moisture(sensor);
+    m = read_moisture(sensor, pump_channel);
 
     // Check
     if (moisture) *moisture = m;

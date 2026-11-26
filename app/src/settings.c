@@ -2,6 +2,7 @@
 
 void settings_set_defaults(settings_t *settings)
 {
+    settings->enabled = false;
     settings->mode = MODE_AUTO;
     settings->freqUnit = UNIT_HOUR;
     settings->freqValue = 2;
@@ -10,6 +11,13 @@ void settings_set_defaults(settings_t *settings)
     settings->burstSec = 5;
     settings->soakDelaySec = 10;
     settings->maxWaterSec = 30;
+}
+
+void app_settings_set_defaults(app_settings_t *settings)
+{
+    for (int i = 0; i < MAX_PLANTS; i++)
+        settings_set_defaults(&settings->plant[i]);
+    settings->plant[0].enabled = true;    // same behaviour as today out of the box
 }
 
 uint32_t settings_interval_ms(const settings_t *settings)
