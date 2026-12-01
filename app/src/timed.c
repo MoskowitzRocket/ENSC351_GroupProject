@@ -26,8 +26,8 @@ static bool pump_set(relay_hal_t *relay, unsigned int channel, bool on)
     // Somethings Gone Wrong 
     // Failed At Start Or Shutdown? What Error? 
     // relay_hal_strerror Shows Us What Error, Shown On Second "%s"
-    debug_log(stderr, "Pump %s failed: %s\n", on ? "start" : "shutdown",
-              relay_hal_strerror(rs));
+    debug_log(stderr, "[timed][P%u] Pump %s failed: %s\n", channel + 1,
+              on ? "start" : "shutdown", relay_hal_strerror(rs));
     return false;
 }
 

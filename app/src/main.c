@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include "hal/cap_moisture.h"
@@ -43,14 +44,24 @@ typedef struct {
 
 #define PUMP_RELAY_CHANNEL 0U
 
+static volatile sig_atomic_t stop_requested = 0;
 
+static void handle_sigint(int signal_number)
+{
+    (void)signal_number;
+    stop_requested = 1;
+}
 
 static void cleanup_hal(app_hal_t *hal)
 {
     if (hal->button_initialized)
         button_cleanup();
-    if (hal->lcd_initialized)
+    if (hal->lcd_initialized) {
+        lcd_hal_status_t status = lcd_hal_clear(&hal->lcd);
+        if (status != LCD_HAL_OK)
+            debug_log(stderr, "LCD clear: %s\n", lcd_hal_strerror(status));
         lcd_hal_cleanup(&hal->lcd);
+    }
     if (hal->relay)
         relay_hal_deinit(hal->relay);
     if (hal->moisture_initialized)
@@ -137,7 +148,7 @@ static int update_plant(app_hal_t *hal, const settings_t *ps, state_t *st,
     if (ps->mode == MODE_AUTO) {
         int m = cap_moisture_hal_read_channel(&hal->moisture, plant);
         if (m < 0) {
-            debug_log(stderr, "Plant %u: moisture read failed\n", plant + 1);
+            debug_log(stderr, "[main][P%u] moisture read failed\n", plant + 1);
             return -1;
         }
         *moisture = m;
@@ -148,6 +159,14 @@ static int update_plant(app_hal_t *hal, const settings_t *ps, state_t *st,
 
 int main(void)
 {
+    struct sigaction action = {0};
+    action.sa_handler = handle_sigint;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0) {
+        perror("sigaction");
+        return 1;
+    }
+
     if (setenv("TZ", "America/Vancouver", 1) != 0)
         debug_log(stderr, "Could not set timezone to America/Vancouver\n");
     tzset();
@@ -173,11 +192,12 @@ int main(void)
         .joystick = &hal.joystick,
         .lcd      = &hal.lcd,
         .relay    = hal.relay,
+        .stop_requested = &stop_requested,
     };
 
     debug_log(stdout, "Plant Waterer Software Starting!!\n");
 
-    while (true) {
+    while (!stop_requested) {
         /* Don't sample setup controls while ANY pump is running (relay noise). */
         bool input_now = !any_watering(state) &&
                          setup_mode_input_active(&hal.joystick, &position);
@@ -185,7 +205,7 @@ int main(void)
         if (input_now && !input_was_pressed) {
             debug_log(stdout, "Input detected, entering setup\n");
             if (setup_mode_run(&setup_ctx, &settings) != 0)
-                break;   /* pump failed to shut off */
+                break;   /* stop requested or pump failed to shut off */
 
             /* EEPROM save goes here once you add it */
             for (int i = 0; i < MAX_PLANTS; i++) {
@@ -218,6 +238,7 @@ int main(void)
         usleep(50 * 1000);
     }
 
+    
     cleanup_hal(&hal);   /* relay_hal_deinit -> all_off */
     return 0;
 }

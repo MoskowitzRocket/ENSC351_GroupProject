@@ -28,10 +28,12 @@ static const char *event_name(ui_event_t event)
     return "UNKNOWN";
 }
 
-static void debug_print_settings(const char *label, const settings_t *settings)
+static void debug_print_settings(const char *label, unsigned int plant,
+                                const settings_t *settings)
 {
-    debug_log(stdout, "[setup] %s: mode=%s freq=%u %s duration=%u sec "
+    debug_log(stdout, "[setup][P%u] %s: mode=%s freq=%u %s duration=%u sec "
                "moisture_threshold=%u burst=%u sec soak=%u sec max=%u sec\n",
+              plant + 1,
               label,
               settings->mode == MODE_AUTO ? "AUTO" : "TIMED",
               (unsigned int)settings->freqValue,
@@ -49,8 +51,11 @@ static void debug_print_settings(const char *label, const settings_t *settings)
 
 bool setup_mode_input_active(joystick_hal_t *joystick, joystick_pos_t *pos)
 {
-    if (button_is_button_pressed())
-        return true;
+    if (button_is_button_pressed()) {
+        usleep(20 * 1000);
+        if (button_is_button_pressed())
+            return true;
+    }
 
     if (joystick_hal_read(joystick, pos) == 0 && pos->direction != NO_DIR)
         return true;
@@ -77,17 +82,38 @@ static ui_event_t ui_read_raw(const setup_mode_ctx_t *ctx)
     return EV_NONE;
 }
 
+#define RELEASE_STABLE_MS 50
+#define PRESS_CONFIRM_MS  30
+
+/* Returns only after inputs have read "idle" continuously for RELEASE_STABLE_MS */
+static void wait_for_stable_release(const setup_mode_ctx_t *ctx)
+{
+    unsigned int quiet = 0;
+    while (quiet < RELEASE_STABLE_MS && !*ctx->stop_requested) {
+        if (ui_read_raw(ctx) == EV_NONE)
+            quiet += 10;
+        else
+            quiet = 0;              /* any activity restarts the timer */
+        usleep(10 * 1000);
+    }
+}
+
 /* Blocks until one input event. A held direction auto-repeats. */
-static ui_event_t ui_wait_event(const setup_mode_ctx_t *ctx)
+static ui_event_t ui_wait_event(const setup_mode_ctx_t *ctx, unsigned int plant)
 {
     static ui_event_t held = EV_NONE;
     static bool repeating = false;
+
+    if (*ctx->stop_requested)
+        return EV_NONE;
 
     if (held != EV_NONE && held != EV_SELECT) {
         unsigned int delay_ms = repeating ? 80 : 400;
         bool still_held = true;
 
         for (unsigned int t = 0; t < delay_ms; t += 10) {
+            if (*ctx->stop_requested)
+                return EV_NONE;
             usleep(10 * 1000);
             if (ui_read_raw(ctx) != held) {
                 still_held = false;
@@ -103,18 +129,30 @@ static ui_event_t ui_wait_event(const setup_mode_ctx_t *ctx)
     held = EV_NONE;
     repeating = false;
 
-    /* Wait for release (also swallows the press that triggered setup). */
-    while (ui_read_raw(ctx) != EV_NONE)
-        usleep(10 * 1000);
-
-    /* Wait for a fresh press. */
     ui_event_t ev;
-    while ((ev = ui_read_raw(ctx)) == EV_NONE)
-        usleep(10 * 1000);
+    for (; !*ctx->stop_requested;) {
+        wait_for_stable_release(ctx);      /* also swallows the press that triggered setup */
+        if (*ctx->stop_requested)
+            return EV_NONE;
 
-    usleep(30 * 1000);   /* debounce */
+        while ((ev = ui_read_raw(ctx)) == EV_NONE && !*ctx->stop_requested)
+            usleep(10 * 1000);
+        if (*ctx->stop_requested)
+            return EV_NONE;
+
+        usleep(PRESS_CONFIRM_MS * 1000);
+        if (ui_read_raw(ctx) == ev)        /* still pressed? then it's real */
+            break;
+        /* otherwise it was a glitch; loop and wait again */
+    }
+    if (*ctx->stop_requested)
+        return EV_NONE;
+
     held = ev;
-    debug_log(stdout, "[setup] input event: %s\n", event_name(ev));
+    if (plant)
+        debug_log(stdout, "[setup][P%u] input event: %s\n", plant, event_name(ev));
+    else
+        debug_log(stdout, "[setup] input event: %s\n", event_name(ev));
     return ev;
 }
 
@@ -139,16 +177,17 @@ static void lcd_show(const setup_mode_ctx_t *ctx, const char *line1,
 
 /* Pick one of N options. Returns the chosen index. */
 static int ui_choose_option(const setup_mode_ctx_t *ctx, const char *title,
-                            const char *const *options, int count, int initial)
+                            const char *const *options, int count, int initial,
+                            unsigned int plant)
 {
     int idx = initial;
 
-    while (true) {
+    while (!*ctx->stop_requested) {
         char line[24];
         snprintf(line, sizeof line, "< %s >", options[idx]);
         lcd_show(ctx, title, line);
 
-        switch (ui_wait_event(ctx)) {
+        switch (ui_wait_event(ctx, plant)) {
         case EV_UP:
         case EV_RIGHT:
             idx = (idx + 1) % count;
@@ -158,36 +197,43 @@ static int ui_choose_option(const setup_mode_ctx_t *ctx, const char *title,
             idx = (idx + count - 1) % count;
             break;
         case EV_SELECT:
-            debug_log(stdout, "[setup] %s selected: %s\n", title, options[idx]);
+            if (plant)
+                debug_log(stdout, "[setup][P%u] %s selected: %s\n", plant,
+                          title, options[idx]);
+            else
+                debug_log(stdout, "[setup] %s selected: %s\n", title,
+                          options[idx]);
             return idx;
         default:
             break;
         }
     }
+    return idx;
 }
 
 /* Pick a number in [min, max]. Up/down = fine step, left/right = coarse. */
 static uint16_t ui_choose_value(const setup_mode_ctx_t *ctx, const char *title,
                                 uint16_t min, uint16_t max, uint16_t initial,
-                                int fine, int coarse, const char *suffix)
+                                int fine, int coarse, const char *suffix,
+                                unsigned int plant)
 {
     int value = initial;
     if (value < min) value = min;
     if (value > max) value = max;
 
-    while (true) {
+    while (!*ctx->stop_requested) {
         char line[24];
         snprintf(line, sizeof line, "%d %s", value, suffix);
         lcd_show(ctx, title, line);
 
-        switch (ui_wait_event(ctx)) {
+        switch (ui_wait_event(ctx, plant)) {
         case EV_UP:     value += fine;   break;
         case EV_DOWN:   value -= fine;   break;
         case EV_RIGHT:  value += coarse; break;
         case EV_LEFT:   value -= coarse; break;
         case EV_SELECT:
-                 debug_log(stdout, "[setup] %s selected: %u %s\n", title,
-                     (unsigned int)value, suffix);
+                 debug_log(stdout, "[setup][P%u] %s selected: %u %s\n", plant,
+                     title, (unsigned int)value, suffix);
             return (uint16_t)value;
         default:        break;
         }
@@ -195,6 +241,7 @@ static uint16_t ui_choose_value(const setup_mode_ctx_t *ctx, const char *title,
         if (value < min) value = min;
         if (value > max) value = max;
     }
+    return (uint16_t)value;
 }
 
 /* ---------- public entry point ---------- */
@@ -219,46 +266,56 @@ static void edit_plant(const setup_mode_ctx_t *ctx, settings_t *s, int plant)
     char title[24];
     char line[24];
 
-    debug_log(stdout, "[setup] editing plant %d\n", plant + 1);
+    debug_log(stdout, "[setup][P%u] editing plant\n", (unsigned int)plant + 1);
 
     plant_title(title, sizeof title, plant, "Enabled:");
     s->enabled = ui_choose_option(ctx, title, onoff_names, 2,
-                                  s->enabled ? 1 : 0) == 1;
+                                  s->enabled ? 1 : 0,
+                                  (unsigned int)plant + 1) == 1;
     if (!s->enabled) {
-        debug_print_settings("plant disabled", s);
+        debug_print_settings("plant disabled", (unsigned int)plant, s);
         return;
     }
 
     plant_title(title, sizeof title, plant, "Mode:");
-    s->mode = (enum Mode)ui_choose_option(ctx, title, mode_names, 2, (int)s->mode);
+    s->mode = (enum Mode)ui_choose_option(ctx, title, mode_names, 2,
+                                           (int)s->mode,
+                                           (unsigned int)plant + 1);
 
     if (s->mode == MODE_AUTO) {
         plant_title(title, sizeof title, plant, "Moist thresh");
         s->moistureThreshold = ui_choose_value(ctx, title, 0, 4095,
-                                               s->moistureThreshold, 1, 25, "");
+                                               s->moistureThreshold, 1, 25, "",
+                                               (unsigned int)plant + 1);
     } else {
         plant_title(title, sizeof title, plant, "Every:");
         s->freqUnit = (enum Unit)ui_choose_option(ctx, title, unit_names, 3,
-                                                  (int)s->freqUnit);
+                                                  (int)s->freqUnit,
+                                                  (unsigned int)plant + 1);
 
         plant_title(title, sizeof title, plant, "Frequency");
         s->freqValue = ui_choose_value(ctx, title, 1, unit_max[s->freqUnit],
-                                       s->freqValue, 1, 5, unit_names[s->freqUnit]);
+                                       s->freqValue, 1, 5, unit_names[s->freqUnit],
+                                       (unsigned int)plant + 1);
 
         plant_title(title, sizeof title, plant, "Water length");
         s->durationSec = ui_choose_value(ctx, title, 1, 600,
-                                         s->durationSec, 1, 10, "sec");
+                                         s->durationSec, 1, 10, "sec",
+                                         (unsigned int)plant + 1);
 
         snprintf(line, sizeof line, "%lu ms", (unsigned long)settings_interval_ms(s));
         plant_title(title, sizeof title, plant, "Interval set");
         lcd_show(ctx, title, line);
         usleep(1500 * 1000);
     }
-    debug_print_settings("final settings", s);
+    debug_print_settings("final settings", (unsigned int)plant, s);
 }
 
 int setup_mode_run(const setup_mode_ctx_t *ctx, app_settings_t *settings)
 {
+    if (*ctx->stop_requested)
+        return 1;
+
     debug_log(stdout, "[setup] entering setup mode\n");
 
     /* All pumps OFF */
@@ -274,7 +331,7 @@ int setup_mode_run(const setup_mode_ctx_t *ctx, app_settings_t *settings)
     const char *options[MAX_PLANTS + 1];
     int sel = 0;
 
-    for (;;) {
+    for (; !*ctx->stop_requested;) {
         for (int i = 0; i < MAX_PLANTS; i++) {
             snprintf(labels[i], sizeof labels[i], "P%d: %s", i + 1,
                      plant_summary(&settings->plant[i]));
@@ -283,11 +340,16 @@ int setup_mode_run(const setup_mode_ctx_t *ctx, app_settings_t *settings)
         snprintf(labels[MAX_PLANTS], sizeof labels[MAX_PLANTS], "Done");
         options[MAX_PLANTS] = labels[MAX_PLANTS];
 
-        sel = ui_choose_option(ctx, "Plant (or Done)", options, MAX_PLANTS + 1, sel);
+        sel = ui_choose_option(ctx, "Plant (or Done)", options,
+                               MAX_PLANTS + 1, sel, 0);
+        if (*ctx->stop_requested)
+            return 1;
         if (sel == MAX_PLANTS)
             break;
 
         edit_plant(ctx, &settings->plant[sel], sel);
+        if (*ctx->stop_requested)
+            return 1;
         sel = MAX_PLANTS;   /* after an edit, default to "Done" */
     }
 
